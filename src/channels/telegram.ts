@@ -1,3 +1,4 @@
+import type { BridgeAck, BridgeJob, BridgeUpdate, LocalTelegramBridge } from '../engine/local-telegram-bridge.js'
 import { choiceSendError } from '../engine/choice-delivery.js'
 import { Agent, ProxyAgent, type Dispatcher } from 'undici'
 import { DeliveryRejected } from '../engine/deferred-delivery.js'
@@ -13,6 +14,7 @@ import { isInboundAddressed, type MentionPolicy } from './mention-policy.js'
 import { renderThinkingBlock } from './thinking-block.js'
 
 export interface TelegramConfig {
+  localTelegramBridge?: LocalTelegramBridge
   token?: string
   stateDir?: string
   host?: { get(name: string): unknown }
@@ -32,12 +34,15 @@ interface TgUpdate {
     from: { id: number }
     message?: {
       message_id: number
+      date?: number
+      from?: { id: number }
       chat: { id: number; type: string }
       message_thread_id?: number
     }
   }
   message?: {
     message_id: number
+    date?: number
     chat: { id: number; type: string }
     from?: { id: number; username?: string; first_name?: string; is_bot?: boolean }
     text?: string
@@ -220,6 +225,9 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
   let username = ''
   let lifecycle: AbortController | undefined
   let pollTask: Promise<void> | undefined
+  const bridge = config.localTelegramBridge
+  let bridgeTask: Promise<void> | undefined
+  let bridgeJobHandler: ((job: BridgeJob, signal: AbortSignal) => Promise<BridgeAck>) | undefined
   // Only metadata is buffered until an album member mentions this bot. Scope
   // admission to chat + sender + album, and bound both lifetime and entry count.
   const albumAccess = new Map<string, { expires: number; addressed: boolean; pending: TgUpdate[]; count: number }>()
@@ -395,6 +403,9 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
   async function api<T>(method: string, body: Record<string, unknown>, timeoutMs = 30_000,
     guard?: { signal: AbortSignal; isCurrent?: () => boolean }, options?: { bulk?: boolean }): Promise<T> {
     if (stopped) throw new DOMException('Telegram channel stopped', 'AbortError')
+    if (bridge && body.chat_id !== undefined && (String(body.chat_id) !== bridge.userId || body.message_thread_id !== undefined)) {
+      throw new Error('Telegram bridge destination denied')
+    }
     const signals = [lifecycle?.signal, guard?.signal].filter((signal): signal is AbortSignal => signal !== undefined)
     const scope = signals.length ? AbortSignal.any(signals) : undefined
     const request = async (signal?: AbortSignal) => {
@@ -602,6 +613,58 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
     }
   }
 
+  async function routeLocalUpdate(update: TgUpdate, bridge: LocalTelegramBridge, signal: AbortSignal): Promise<void> {
+    const callback = update.callback_query
+    const message = callback ? callback.message : update.message
+    const sender = callback?.from ?? update.message?.from
+    let receipt: string | undefined
+    let answerCallback = false
+    if (message?.chat.type === 'private' && message.message_thread_id === undefined
+      && !update.message?.from?.is_bot && bridge.owns(String(message.chat.id), String(sender?.id))
+      && (!callback || (callback.data && String(callback.message?.from?.id) === botId))) {
+      const data: BridgeUpdate = {
+        updateId: String(update.update_id), chatId: String(message.chat.id), userId: String(sender?.id),
+        messageId: String(message.message_id), timestamp: message.date ?? 0, text: update.message?.text ?? '',
+        ...(callback ? { callbackId: callback.id, callbackData: callback.data } : {}),
+      }
+      // Captions and attachments never become bridge commands.
+      if (data.text.trim() || callback) receipt = await bridge.route(data, signal)
+      else receipt = 'Text messages only.'
+      answerCallback = !!callback
+    }
+    // Commit the cursor only after the bridge has durably consumed an authorized update.
+    const next = update.update_id + 1
+    if (persist) cursorFile.write({ offset: next })
+    offset = next
+    if (callback && answerCallback) await api('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => undefined)
+    if (receipt) await sendMessageText(bridge.userId, receipt).catch(() => log('[telegram] Local bridge receipt failed'))
+  }
+
+  async function pollBridge(bridge: LocalTelegramBridge, signal: AbortSignal): Promise<void> {
+    let pending: { id: string; status: BridgeAck } | undefined
+    let failing = false
+    while (!signal.aborted) {
+      try {
+        if (!pending && bridgeJobHandler) {
+          const job = await bridge.next(signal)
+          if (job) {
+            pending = { id: job.id, status: 'unknown' }
+            pending.status = await bridgeJobHandler(job, signal)
+          }
+        }
+        if (pending) {
+          await bridge.ack(pending.id, pending.status, signal)
+          pending = undefined
+        }
+        failing = false
+      } catch {
+        if (!signal.aborted && !failing) log('[telegram] Local bridge job poll failed')
+        failing = true
+      }
+      await sleepWithSignal(5_000, signal).catch(() => undefined)
+    }
+  }
+
   async function pollLoop(): Promise<void> {
     while (!stopped) {
       try {
@@ -617,6 +680,10 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
         lastError = ''
         for (const update of updates) {
           if (stopped) break
+          if (bridge) {
+            await routeLocalUpdate(update, bridge, lifecycle!.signal)
+            continue
+          }
           // Telegram offset 是 at-most-once 取舍：先确认游标可避免崩溃重启后重复驱动 agent，代价是极端情况下丢一条未完成消息。
           offset = update.update_id + 1
           if (persist) cursorFile.write({ offset })
@@ -745,7 +812,8 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
     label: 'Telegram',
     maxMessageLength: 4000,
     /** 占位消息支持顶部状态行（思考 / 工具进度），网关据此推送中间态。 */
-    replyStatus: true,
+    replyStatus: !bridge,
+    ...(bridge ? { skipInterimText: true } : {}),
     interactionRetryRequiresDefinite: true,
     async start() {
       clearThinking()
@@ -759,6 +827,7 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
       username = me.username ?? ''
       const hook = await api<{ url?: string }>('getWebhookInfo', {})
       if (hook.url) throw Object.assign(new Error('该 Telegram 机器人已配置 Webhook，请先在原服务中移除。'), { code: 'webhook-configured' })
+      if (bridge) bridgeTask = pollBridge(bridge, lifecycle.signal)
       log('[telegram] 开始长轮询')
       pollTask = supervisePoll().catch((error) => {
         if (!stopped) log(`[telegram] 轮询循环退出: ${error instanceof Error ? error.message : String(error)}`)
@@ -771,6 +840,8 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
       lifecycle?.abort()
       await pollTask?.catch(() => undefined)
       pollTask = undefined
+      await bridgeTask
+      bridgeTask = undefined
       lifecycle = undefined
       if (dispatcher) await dispatcher.close().catch(() => dispatcher?.destroy())
       if (persist) cursorFile.write({ offset })
@@ -780,6 +851,7 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
       await sendMessageText(chatId, text)
     },
     async sendFile(chatId, file, signal) {
+      if (bridge) throw new Error('File delivery is disabled for the local Telegram bridge')
       if (stopped) throw new DOMException('Telegram channel stopped', 'AbortError')
       const route = parseTelegramChatId(chatId)
       await retryTelegram(async attemptSignal => {
@@ -1055,6 +1127,7 @@ export function createTelegramChannel(config: TelegramConfig, log: (line: string
     sendThinking: publishThinking,
     maxThinkingChars: 4096,
     setMessageHandler(h) { handler = h },
+    ...(bridge ? { setBridgeJobHandler(h: NonNullable<typeof bridgeJobHandler>) { bridgeJobHandler = h } } : {}),
     setTopicEditHandler(h) { onTopicEdited = h },
     async diagnose(signal) {
       const query = async (method: string) => {

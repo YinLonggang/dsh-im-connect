@@ -1,3 +1,4 @@
+import type {} from '@deepseek-ai/dsh-llm'
 import { replyText } from './engine/command-locale.js'
 import { normalizeCommandPermissions, type CommandPermissions } from './engine/command-permissions.js'
 import type { Context } from '@deepseek-ai/cordis'
@@ -1479,12 +1480,30 @@ export class ChannelManager {
     return out
   }
 
+  installLocalModelGate(): () => void {
+    const bridge = this.engineConfig.localTelegramBridge
+    if (!bridge) return () => {}
+    const engine = this.engine
+    return this.ctx.on('llm/stream', async function* (options, next) {
+      const jobId = engine.bridgeJobForModel(options.sessionId)
+      if (!jobId || !await bridge.permits(options.signal, jobId)
+        || engine.bridgeJobForModel(options.sessionId) !== jobId) {
+        throw new Error('Model requests are closed for the local Telegram bridge')
+      }
+      yield* next()
+    }, { global: true, prepend: true })
+  }
+
   private async startOne(id: string): Promise<void> {
     await this.stopOne(id)
     if (this.disposed) return
     const state = this.store.channels[id]
     if (!state) throw new Error('账号不存在')
     const platform = this.platformOf(id, state)
+    const bridge = this.engineConfig.localTelegramBridge
+    if (bridge && (id !== bridge.accountId || platform !== 'telegram' || this.accountEngineConfig(id).agentPreset !== bridge.preset)) {
+      throw new Error('Account is outside the dedicated Telegram bridge configuration')
+    }
     if (id === 'weixin') await this.migrateLegacyWeixinToken()
     const resolved = await this.resolveSecrets(platform, id, state.config ?? {})
     if (this.disposed) return
@@ -1496,6 +1515,7 @@ export class ChannelManager {
     try {
       adapter = createChannelAdapter(platform, resolved, this.log, accountDir, {
         accountId: id,
+        localTelegramBridge: bridge,
         accountLabel: state.name || `${CHANNEL_META[platform].label}账号`,
         host: this.ctx,
         onWeixinBotToken: async (token) => {

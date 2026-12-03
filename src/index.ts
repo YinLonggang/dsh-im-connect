@@ -10,6 +10,7 @@ import { ChannelManager } from './manager.js'
 import { DEFAULT_THINKING_MAX_CHARS, type EngineConfig } from './engine/types.js'
 import type { TopicMode } from './engine/topic-title.js'
 import { createRotatingFileAppender } from './engine/file-log.js'
+import { localTelegramBridgeFromEnv } from './engine/local-telegram-bridge.js'
 import { withReplyLocale } from './engine/command-locale.js'
 
 export const name = 'dsh-im-connect'
@@ -80,6 +81,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
   }
 
   const engineConfig: EngineConfig = {
+    localTelegramBridge: localTelegramBridgeFromEnv(),
     cwd: config.cwd || process.cwd(),
     provider: config.provider,
     model: config.model,
@@ -99,6 +101,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
   log(`[boot] ChannelManager 构造 ${Date.now() - applyStarted}ms`)
   // 分段回复：把「用标记分隔多条消息」的规则挂进系统提示。
   // 只有本插件已绑定、且该账号开启了分段回复的会话才拿到这段说明，其余会话提示词不变。
+  ctx.effect(() => manager.installLocalModelGate(), 'im-connect.local-model-gate')
   const promptHost = ctx as unknown as {
     systemPrompt?: {
       getSectionOrder?(slot: string): number
@@ -148,16 +151,17 @@ export function apply(ctx: Context, config: PluginConfig): void {
     })
   }, 'im-connect.group-sender-section')
   ctx.effect(() => {
-    manager.registerApi(ctx)
+    if (!engineConfig.localTelegramBridge) manager.registerApi(ctx)
     const reportStartupError = (error: unknown) => {
       fileLog.append(`${new Date().toISOString()} [boot] 初始化失败: ${error instanceof Error ? error.message : String(error)}\n`)
     }
-    const recovered = manager.initEnabled().then(() => manager.recoverMappedSessions())
+    const recovered = manager.initEnabled()
+      .then(() => engineConfig.localTelegramBridge ? undefined : manager.recoverMappedSessions())
     void recovered.catch(reportStartupError)
     // 工作区服务可能晚于 IM 启动，且无 Web 的宿主仍须恢复频道映射。
     // sessionController 与 workspaceRegistry 是对齐工作区所必需的核心宿主服务；
     // sessionQuery 用于深度穿透未带投影的冷会话，作为可选渐进增强在 router 内按需动态获取，避免非检索环境阻塞对齐。
-    ctx.inject(['sessionController', 'workspaceRegistry'], scope => {
+    if (!engineConfig.localTelegramBridge) ctx.inject(['sessionController', 'workspaceRegistry'], scope => {
       scope.effect(() => {
         let active = true
         void recovered.then(() => manager.attachMappedSessions(() => active), () => {}).catch(reportStartupError)

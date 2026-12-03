@@ -1,3 +1,4 @@
+import type { LocalTelegramBridge } from '../engine/local-telegram-bridge.js'
 import type { ChannelAdapter } from '../engine/types.js'
 import type { ChannelId } from '../engine/session-id.js'
 import { createDingtalkChannel } from './dingtalk.js'
@@ -16,7 +17,7 @@ export function createChannelAdapter(
   config: Record<string, string>,
   log: (line: string) => void,
   stateDir: string,
-  options?: { accountId?: string; accountLabel?: string; host?: { get(name: string): unknown }; onWeixinBotToken?: (token: string | undefined) => void | Promise<void>; loadFeishuSdk?: () => Promise<typeof import('@larksuiteoapi/node-sdk')> },
+  options?: { localTelegramBridge?: LocalTelegramBridge; accountId?: string; accountLabel?: string; host?: { get(name: string): unknown }; onWeixinBotToken?: (token: string | undefined) => void | Promise<void>; loadFeishuSdk?: () => Promise<typeof import('@larksuiteoapi/node-sdk')> },
 ): ChannelAdapter | undefined {
   let adapter: ChannelAdapter | undefined
   const imageOptions = ['qq', 'wecom', 'dingtalk'].includes(id)
@@ -26,6 +27,7 @@ export function createChannelAdapter(
       const freeChatGroups = parseChatIdList(config.freeChatGroups)
       adapter = createTelegramChannel({
         token: config.token,
+        localTelegramBridge: options?.localTelegramBridge,
         stateDir,
         host: options?.host,
         proxyMode: config.proxyMode as 'inherit' | 'direct' | 'custom' | undefined,

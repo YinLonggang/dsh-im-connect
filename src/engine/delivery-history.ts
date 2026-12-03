@@ -1,3 +1,4 @@
+import type { HistoryEvent } from './session-history.js'
 import { recoverTurn } from './deferred-delivery.js'
 
 type RecordEntry = { type: string; event?: { seq?: number; type?: string; data?: any } }
@@ -8,9 +9,19 @@ interface Reader {
 }
 
 /** 使用 Chat 的冷历史读取接口，不 resolveAgent，不恢复执行。读取窗口有界。 */
-export async function readDeliveryHistory(host: { get(name: string): unknown }, sessionId: string, requestId: string, signal: AbortSignal, skipInterimText = false) {
+export async function readDeliveryHistory(host: { get(name: string): unknown }, sessionId: string, requestId: string, signal: AbortSignal, skipInterimText = false, localBridge = false) {
   const reader = host.get('sessionController') as Reader | undefined
-  if (!reader?.follow) return undefined
+  if (!reader?.follow) {
+    if (!localBridge) return
+    const query = host.get('sessionQuery') as {
+      observeSession(id: string): Promise<Disposable & { events: readonly HistoryEvent[] }>
+    } | undefined
+    if (!query?.observeSession) return
+    signal.throwIfAborted()
+    using observed = await query.observeSession(sessionId)
+    signal.throwIfAborted()
+    return recoverTurn(observed.events.slice(-20_000), requestId, skipInterimText)
+  }
   const address = { kind: 'session', sessionId }
   let snapshot: (Page & { cursor: number }) | undefined
   for await (const frame of await reader.follow({ address, maxMessages: 100 }, signal)) {

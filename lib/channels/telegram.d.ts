@@ -1,6 +1,8 @@
+import type { LocalTelegramBridge } from '../engine/local-telegram-bridge.js';
 import type { ChannelAdapter } from '../engine/types.js';
 import { type MentionPolicy } from './mention-policy.js';
 export interface TelegramConfig {
+    localTelegramBridge?: LocalTelegramBridge;
     token?: string;
     stateDir?: string;
     host?: {

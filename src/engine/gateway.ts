@@ -24,7 +24,8 @@ import { feishuGroupSenderInstruction, mergeGroupContexts, prependGroupContext }
 import { SessionMapStore } from './session-store.js'
 import { readSessionHistory } from './session-history.js'
 import { TopicTitleStore, clampTopicName, type TopicMode } from './topic-title.js'
-import { type ChatKind } from './session-id.js'
+import type { BridgeAck, BridgeJob } from './local-telegram-bridge.js'
+import { sessionKeyOf, type ChatKind } from './session-id.js'
 import { decideAccess } from './access.js'
 import { splitText } from './split.js'
 import { describeToolCall, formatThinkingChars, formatToolDuration } from './status-line.js'
@@ -360,8 +361,52 @@ export class ImEngine {
 
   register(channel: ChannelAdapter): void {
     this.channels.set(channel.id, channel)
+    const bridge = this.config.localTelegramBridge
+    if (bridge?.accountId === channel.id) {
+      if (!channel.setBridgeJobHandler) throw new Error('Local bridge requires a Telegram adapter')
+      channel.setBridgeJobHandler((job, signal) => this.submitBridgeJob(channel, job, signal))
+      return
+    }
     channel.setMessageHandler((msg) => this.enqueue(channel.id, msg))
     channel.setTopicEditHandler?.((chatId, name) => this.observeTopicEdit(channel.id, chatId, name))
+  }
+
+  permitsBridgeSession(sessionId?: string): boolean {
+    const bridge = this.config.localTelegramBridge
+    if (!bridge || !sessionId || this.disposed || !this.channels.has(bridge.accountId)) return false
+    const record = this.store.get(sessionKeyOf(bridge.accountId, 'dm', bridge.userId))
+    return record?.sessionId === sessionId && !record.adopted && !record.detached && !record.muted
+      && record.agentPreset === bridge.preset && this.resolveConfig(bridge.accountId).agentPreset === bridge.preset
+  }
+
+  bridgeJobForModel(sessionId: string | undefined): string | undefined {
+    if (!sessionId || !this.permitsBridgeSession(sessionId)) return
+    const id = this.deferred.activeRequest(sessionId, this.observedTurns.get(sessionId))
+    if (id?.startsWith('local-telegram-')) return id.slice('local-telegram-'.length)
+  }
+
+  private async submitBridgeJob(channel: ChannelAdapter, job: BridgeJob, signal: AbortSignal): Promise<BridgeAck> {
+    const bridge = this.config.localTelegramBridge!
+    if (!bridge.owns(job.chatId, job.userId) || this.resolveConfig(channel.id).agentPreset !== bridge.preset) return 'retry'
+    const msg: ImMessage = { chatId: job.chatId, userId: job.userId, messageId: job.id, kind: 'dm', addressed: true, text: job.text }
+    const id = `local-telegram-${job.id}`
+    const entry = () => this.deferred.list(channel.id, msg).find(item => item.id === id)
+    const existing = entry()
+    if (existing && existing.status !== 'rejected') return existing.turn === undefined ? 'unknown' : 'submitted'
+    try {
+      const current = this.store.get(sessionKeyOf(channel.id, 'dm', msg.chatId))
+      if (current && !this.permitsBridgeSession(current.sessionId)) return 'retry'
+      if (current) {
+        const agents = this.ctx.get('agents') as { get?(id: string): { status?: string } | undefined } | undefined
+        if (agents?.get?.(current.sessionId)?.status === 'running') return 'retry'
+      }
+      return await this.inject(channel, msg, [msg], { job, id, signal }) ? 'submitted' : 'retry'
+    } catch {
+      const delivery = entry()
+      if (delivery && delivery.status !== 'rejected') return 'unknown'
+      this.log('[im-local-bridge] Job was not submitted')
+      return 'retry'
+    }
   }
 
   unregister(channelId: string): void {
@@ -460,6 +505,8 @@ export class ImEngine {
   }
 
   private accessDecision(channelId: string, channel: ChannelAdapter, msg: ImMessage, addressed = msg.addressed): ReturnType<typeof decideAccess> {
+    const bridge = this.config.localTelegramBridge
+    if (bridge?.accountId === channelId) return msg.kind === 'dm' && bridge.owns(msg.chatId, msg.userId) ? 'allow' : 'ignore'
     return decideAccess({
       userAllowed: msg.kind === 'group' ? this.userAllowed(channelId, msg.userId) : this.isAuthorized(channelId, channel, msg),
       kind: msg.kind === 'group' ? 'group' : 'dm',
@@ -642,15 +689,21 @@ export class ImEngine {
   private validDelivery(entry: DeferredEntry): boolean {
     const channel = this.channels.get(entry.channelId)
     if (this.disposed || !channel) return false
+    const bridge = this.config.localTelegramBridge
+    if (bridge?.accountId === channel.id) {
+      return entry.id.startsWith('local-telegram-') && bridge.owns(entry.message.chatId, entry.message.userId)
+        && this.permitsBridgeSession(entry.sessionId)
+    }
     const binding = this.router.lookup(entry.channelId, entry.message.kind ?? 'dm', entry.message.chatId)
     return binding?.sessionId === entry.sessionId && (entry.turn === undefined || !this.progress.hasNewerTurn(entry.sessionId, entry.turn))
       && this.accessDecision(entry.channelId, channel, entry.message, true) === 'allow'
   }
 
   private async recoverDelivery(entry: DeferredEntry, fresh = false, explicit = false): Promise<'missing' | 'unavailable' | undefined> {
+    if (this.config.localTelegramBridge?.accountId === entry.channelId && !this.channels.has(entry.channelId)) return
     return this.deferred.recover(entry.id, async current => {
       const signal = AbortSignal.any([this.recoveryScope.signal, AbortSignal.timeout(30_000)])
-      const result = await readDeliveryHistory(this.ctx, current.sessionId, current.id, signal, this.channels.get(current.channelId)?.skipInterimText)
+      const result = await readDeliveryHistory(this.ctx, current.sessionId, current.id, signal, this.channels.get(current.channelId)?.skipInterimText, this.config.localTelegramBridge?.accountId === current.channelId)
       if (!result) return undefined
       return withReplyLocale(this.ctx, () => ({ turn: result.turn, text: [result.text ? replyText('补发此前任务的结果（不会重新执行任务）：') : '', result.text,
         result.kind === 'completed' ? replyText('此前任务已完成。文件请在原会话查看。') : result.kind === 'error' ? replyText('此前任务失败，已生成的内容保留。') : replyText('此前任务已停止，已生成的内容保留。')].filter(Boolean).join('\n\n') }))
@@ -777,14 +830,16 @@ export class ImEngine {
     }
   }
 
-  private async inject(channel: ChannelAdapter, msg: ImMessage, sources: ImMessage[] = [msg]): Promise<void> {
+  private async inject(channel: ChannelAdapter, msg: ImMessage, sources: ImMessage[] = [msg], local?: {
+    job: BridgeJob; id: string; signal: AbortSignal
+  }): Promise<boolean | undefined> {
     if (this.disposed || this.channels.get(channel.id) !== channel) return
     if (sources.some(source => source.kind === 'group' && this.accessDecision(channel.id, channel, source, true) !== 'allow')) return
     let scope = this.inputScopes.get(channel.id)
     if (!scope) this.inputScopes.set(channel.id, scope = new AbortController())
-    const { signal } = scope
+    const signal = local ? AbortSignal.any([scope.signal, local.signal]) : scope.signal
     // 账号级发送方式：steer 作为补充指令进入下一步边界，不再显示「排队中」。
-    const sendMode: SendMode = this.resolveConfig(channel.id).sendMode === 'steer' ? 'steer' : 'queue'
+    const sendMode: SendMode = !local && this.resolveConfig(channel.id).sendMode === 'steer' ? 'steer' : 'queue'
     const items = sources.map(source => new MessageProgress(channel, source, this.ctx, this.log, sendMode === 'steer' ? 'processing' : 'queued'))
     let accepted = false
     let submitted = false
@@ -792,17 +847,24 @@ export class ImEngine {
     let reject = () => { for (const item of items) item.finish('error') }
     try {
       const kind: ChatKind = msg.kind === 'group' ? 'group' : 'dm'
-      const initialTitle = initialSessionTitle(msg.text) || initialSessionTitle(msg.media?.find(item => item.name)?.name || '')
+      const initialTitle = local ? 'Telegram' : initialSessionTitle(msg.text) || initialSessionTitle(msg.media?.find(item => item.name)?.name || '')
       const fallbackTitle = kind === 'dm' ? (msg.username || msg.chatId) : msg.chatId
       const title = initialTitle || fallbackTitle
       const idleLimitMs = Math.max(0, (this.resolveConfig(channel.id).sessionIdleMinutes ?? 0) * 60_000)
-      if (idleLimitMs > 0 && !signal.aborted) await this.rotateIdleSession(channel, kind, msg, title, idleLimitMs)
+      if (!local && idleLimitMs > 0 && !signal.aborted) await this.rotateIdleSession(channel, kind, msg, title, idleLimitMs)
       const binding = await this.router.getOrCreate(channel.id, kind, msg.chatId, title)
       this.router.touch(channel.id, kind, msg.chatId)
       if (initialTitle) this.router.setTitle(binding.sessionId, initialTitle, 'message')
       const content: Array<Record<string, unknown>> = []
       const groupContext = kind === 'group' ? (mergeGroupContexts(sources) ?? msg.groupContext) : undefined
-      const promptText = prependGroupContext(msg.text, groupContext, (msg.media?.length ?? 0) > 0)
+      const promptText = local ? JSON.stringify({
+        localDate: new Intl.DateTimeFormat('sv-SE', {
+          timeZone: local.job.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+        }).format(new Date(local.job.timestamp * 1000)),
+        timezone: local.job.timezone,
+        receivedAt: new Date(local.job.timestamp * 1000).toISOString(),
+        text: msg.text,
+      }) : prependGroupContext(msg.text, groupContext, (msg.media?.length ?? 0) > 0)
       if (promptText) content.push({ type: 'text', text: promptText })
       for (const media of msg.media ?? []) {
         if (media.kind === 'image') content.push(await imagePromptPart(media))
@@ -816,7 +878,9 @@ export class ImEngine {
       this.interactionMessageIds.set(binding.sessionId, msg.messageId)
       this.streams.reset(`${channel.id}:${msg.chatId}`)
       if (signal.aborted) return
-      requestId = crypto.randomUUID()
+      if (local && (!this.permitsBridgeSession(binding.sessionId)
+        || !await this.config.localTelegramBridge!.permits(signal, local.job.id))) return
+      requestId = local?.id ?? crypto.randomUUID()
       this.deferred.begin(requestId, binding.sessionId, channel.id, { ...msg, userId: msg.userId ?? sources[0]?.userId })
       reject = this.progress.begin(binding.sessionId, requestId, items)
       if (content.some(part => part.type === 'image' || part.type === 'file')) {
@@ -841,6 +905,7 @@ export class ImEngine {
       }
       accepted = true
       this.log(`[${channel.id}] 已注入 ${binding.sessionId}`)
+      return true
     } catch (error) {
       try { if (requestId) this.deferred.reject(requestId, !submitted) }
       catch { this.log('[im-delivery] 注入失败记录落盘失败，已暂停本进程恢复') }
@@ -852,7 +917,8 @@ export class ImEngine {
 
   private cancelInputs(channelId: string): void {
     this.thinking.cancelChannel(channelId)
-    if (!this.disposed) this.deferred.block(channelId)
+    if (this.config.localTelegramBridge?.accountId === channelId) this.deferred.release(undefined, channelId)
+    else if (!this.disposed) this.deferred.block(channelId)
     this.choices.clear(channelId)
     this.progress.cancel(channelId)
     for (const key of this.mergedMessages.keys()) if (key.startsWith(channelId + ':')) { this.mergedMessages.delete(key); this.merger.cancel(key) }
@@ -923,6 +989,7 @@ export class ImEngine {
     const sessionId = rawSessionId ? String(rawSessionId) : ''
     if (!sessionId || !this.router.bindingForSession(sessionId)) return next()
     const refused = currentContract ? 'rejected' : { behavior: 'reject' as const }
+    if (this.config.localTelegramBridge?.accountId === this.router.bindingForSession(sessionId)?.channelId) return refused
     const cancelled = currentContract ? 'cancelled' : { behavior: 'reject' as const }
     if (req.signal?.aborted) return cancelled
     return await this.runInteraction(sessionId, async () => {
@@ -1020,6 +1087,9 @@ export class ImEngine {
     const rawSessionId = req.agent?.session?.id ?? req.agent?.id
     const sessionId = rawSessionId ? String(rawSessionId) : ''
     if (!sessionId || !this.router.bindingForSession(sessionId)) return next()
+    if (this.config.localTelegramBridge?.accountId === this.router.bindingForSession(sessionId)?.channelId) {
+      throw new Error('Interactive tools are disabled for the local Telegram bridge')
+    }
     const questions = req.questions
     if (!Array.isArray(questions)
       || questions.length === 0
@@ -1244,6 +1314,10 @@ export class ImEngine {
     const turn = event.data?.turn ?? this.observedTurns.get(id)
     const binding = this.router.bindingForSession(id)
     const channel = binding && this.channels.get(binding.channelId)
+    const bridge = this.config.localTelegramBridge
+    if (bridge && binding?.channelId === bridge.accountId) {
+      if (!this.permitsBridgeSession(id) || ['assistant/chunk', 'tool/call', 'tool/result'].includes(event.type ?? '')) return Promise.resolve()
+    }
     // 中间态按回合清零：冷回合和被准入拦下的回合都走不到 turn/end 里的清理，
     // 上一回合的思考字数会让新回合的首个「思考中」迟迟不出现。
     if (event.type === 'turn/start' && binding) this.streamHints.delete(`${binding.channelId}:${binding.chatId}`)
@@ -1689,6 +1763,7 @@ export class ImEngine {
     // 显式声明 NO_REPLY 静默协议的回合，收口时不追加任何通知
     if (result.status === 'empty' && isSilent) return
     const status = result.status
+    const bridged = this.config.localTelegramBridge?.accountId === channel.id
     const valid = () => {
       const current = this.router.lookup(channel.id, message.kind ?? 'dm', message.chatId)
       return !this.disposed && this.channels.get(channel.id) === channel && current?.sessionId === result.sessionId
@@ -1704,12 +1779,13 @@ export class ImEngine {
         empty: replyText('本次处理已结束，未返回可投递的结果。可补充要求后继续。'),
         error: [
           replyText('本次处理失败，已返回的内容保留。请查看会话状态，或补充要求后重试。'),
-          result.errorDetail ? replyText('原因：{0}', result.errorDetail) : '',
+          !bridged && result.errorDetail ? replyText('原因：{0}', result.errorDetail) : '',
         ].filter(Boolean).join('\n\n'),
         cancelled: result.reasonKind === 'max-tokens'
           ? replyText('本次处理已达到输出长度上限，已返回的内容保留。可发送「继续」接续生成。')
           : replyText('本次处理已停止，已返回的内容保留。可直接发消息继续。'),
-        'delivery-failed': replyText('本次处理已结束，但部分回复或文件未能发送。查看交付记录：/delivery；完整结果和文件请在网页查看，不会自动重复执行任务。'),
+        'delivery-failed': bridged ? '本次处理已结束，部分回复的送达状态未知。'
+          : replyText('本次处理已结束，但部分回复或文件未能发送。查看交付记录：/delivery；完整结果和文件请在网页查看，不会自动重复执行任务。'),
       })[status]
       if (!valid()) return
       const noticeId = `completion:${result.sessionId}:${result.turn}:${status}`

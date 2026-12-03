@@ -1,6 +1,8 @@
+import type { LocalTelegramBridge } from '../engine/local-telegram-bridge.js';
 import type { ChannelAdapter } from '../engine/types.js';
 import type { ChannelId } from '../engine/session-id.js';
 export declare function createChannelAdapter(id: ChannelId, config: Record<string, string>, log: (line: string) => void, stateDir: string, options?: {
+    localTelegramBridge?: LocalTelegramBridge;
     accountId?: string;
     accountLabel?: string;
     host?: {

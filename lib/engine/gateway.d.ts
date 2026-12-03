@@ -98,6 +98,9 @@ export declare class ImEngine {
     recoverMappedSessions(): Promise<void>;
     attachMappedSessions(active: () => boolean): Promise<void>;
     register(channel: ChannelAdapter): void;
+    permitsBridgeSession(sessionId?: string): boolean;
+    bridgeJobForModel(sessionId: string | undefined): string | undefined;
+    private submitBridgeJob;
     unregister(channelId: string): void;
     addAllowed(channelId: string, userId: string): void;
     reloadChannel(channelId: string, options?: {

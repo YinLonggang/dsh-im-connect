@@ -39,6 +39,7 @@ export declare class DeferredDelivery {
     beginNotice(id: string, sessionId: string, channelId: string, message: ImMessage, text: string, turn?: number): boolean;
     reject(id: string, definite?: boolean): void;
     patch(id: string, update: Partial<DeferredEntry>): void;
+    activeRequest(sessionId: string, turn: number | undefined): string | undefined;
     claim(sessionId: string, turn: number, requestId: string): void;
     /** Save authoritative reply text before platform I/O, independent of later history availability. */
     preserveText(sessionId: string, turn: number | undefined, text: string): void;

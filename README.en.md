@@ -528,6 +528,10 @@ Delivery tracking starts with ordinary IM messages received after this feature i
 - Records and resend actions are scoped to the original sender in the current chat, subject to admission and command permissions. Disabling an account, changing the session binding, or changing access pauses recovery. Restore the original binding and access before retrying manually.
 - Recovery is available for 7 days per record, with at most 1,000 records. Delivered and definitively rejected records are removed first when capacity is reached; expired records are cleaned up when a new message arrives. Background checks run in batches every 30 seconds. Unreadable history or unfinished tasks remain pending. Recovery does not resume task execution.
 
+## Optional local Telegram bridge
+
+A dedicated host can route one Telegram private chat through a local service. See [configuration and protocol](docs/local-telegram-bridge.md).
+
 ## License
 
 Security guidance is in [SECURITY.md](SECURITY.md).

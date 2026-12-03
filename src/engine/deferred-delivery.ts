@@ -83,7 +83,7 @@ export class DeferredDelivery {
   }
   begin(id: string, sessionId: string, channelId: string, message: ImMessage): void {
     const previous = this.entries
-    this.entries = this.entries.filter(e => Date.now() - e.createdAt < 7 * 86400_000)
+    this.entries = this.entries.filter(e => Date.now() - e.createdAt < 7 * 86400_000 && !(e.id === id && e.status === 'rejected'))
     while (this.entries.length >= 1000 && this.entries.some(e => ['sent', 'rejected'].includes(e.status))) this.entries.splice(this.entries.findIndex(e => ['sent', 'rejected'].includes(e.status)), 1)
     if (this.entries.length >= 1000) { this.entries = previous; throw new Error('Delivery journal full; inspect /delivery') }
     this.entries.push({ id, sessionId, channelId, message: { chatId: message.chatId, userId: message.userId, kind: message.kind ?? 'dm', text: '', addressed: true }, createdAt: Date.now(), status: 'waiting', offset: 0 })
@@ -123,6 +123,11 @@ export class DeferredDelivery {
       Object.assign(entry, previous)
       throw error
     }
+  }
+  activeRequest(sessionId: string, turn: number | undefined): string | undefined {
+    if (turn === undefined) return
+    return this.entries.find(entry => entry.sessionId === sessionId && entry.turn === turn && this.active.has(entry.id)
+      && (entry.status === 'waiting' || entry.status === 'unknown'))?.id
   }
   claim(sessionId: string, turn: number, requestId: string): void {
     for (const e of this.entries) if (e.sessionId === sessionId && e.id === requestId && e.turn === undefined) this.patch(e.id, { turn })

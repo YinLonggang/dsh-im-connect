@@ -227,6 +227,7 @@ export declare class ChannelManager {
     permissionOptions(): PermissionOptionView[];
     private permissionPresets;
     private listModelCatalog;
+    installLocalModelGate(): () => void;
     private startOne;
     private stopOne;
     private persistSecrets;

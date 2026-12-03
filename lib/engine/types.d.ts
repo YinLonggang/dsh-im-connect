@@ -73,6 +73,7 @@ export interface ChannelAdapter {
     send(chatId: string, text: string): Promise<void>;
     /** 稳定收件目标可用时允许后台补发；没有此能力的渠道等待原聊天新消息。 */
     canDeliverDeferred?(): boolean;
+    setBridgeJobHandler?(handler: (job: import('./local-telegram-bridge.js').BridgeJob, signal: AbortSignal) => Promise<import('./local-telegram-bridge.js').BridgeAck>): void;
     /** 原生选择卡片的容量，用于菜单分页；超长正文仍完整降级为文字。 */
     readonly choiceLimits?: {
         maxButtons: number;
@@ -174,6 +175,7 @@ export interface ThinkingOptions {
  */
 export type SendMode = 'queue' | 'steer';
 export interface EngineConfig {
+    localTelegramBridge?: import('./local-telegram-bridge.js').LocalTelegramBridge;
     cwd: string;
     provider: string;
     model: string;
